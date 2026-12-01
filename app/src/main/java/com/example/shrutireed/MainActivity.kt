@@ -7,20 +7,35 @@ import android.media.AudioTrack
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.PI
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.tanh
 
@@ -31,286 +46,541 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class NoteSpec(val label: String, val short: String, val semitone: Int, val locked: Boolean = false)
+// ---------------------------------------------------------------------------
+// Note data. Position 0 = Sa (C), 12 notes per octave.
+// ---------------------------------------------------------------------------
+private val noteNames = listOf("Sa", "Komal Re", "Shuddh Re", "Komal Ga", "Shuddh Ga",
+    "Shuddh Ma", "Tivra Ma", "Pa", "Komal Dha", "Shuddh Dha", "Komal Ni", "Shuddh Ni")
+private val noteShort = listOf("S", "r", "R", "g", "G", "m", "M", "P", "d", "D", "n", "N")
+private val westNames = listOf("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+private val isBlackPos = listOf(false, true, false, true, false, false, true, false, true, false, true, false)
 
-// Twelve chromatic positions relative to the chosen tonic Sa.
-private val noteSpecs = listOf(
-    NoteSpec("Sa", "S", 0, true),
-    NoteSpec("Komal Re", "r", 1),
-    NoteSpec("Shuddh Re", "R", 2),
-    NoteSpec("Komal Ga", "g", 3),
-    NoteSpec("Shuddh Ga", "G", 4),
-    NoteSpec("Shuddh Ma", "m", 5),
-    NoteSpec("Tivra Ma", "M", 6),
-    NoteSpec("Pa", "P", 7, true),
-    NoteSpec("Komal Dha", "d", 8),
-    NoteSpec("Shuddh Dha", "D", 9),
-    NoteSpec("Komal Ni", "n", 10),
-    NoteSpec("Shuddh Ni", "N", 11)
-)
+// Ratios from the 22 Shruti frequency table (Sa = 1/1, Pa = 3/2).
+private val firstRatios = listOf(1.0, 256.0 / 243, 10.0 / 9, 32.0 / 27, 5.0 / 4, 4.0 / 3,
+    45.0 / 32, 3.0 / 2, 128.0 / 81, 5.0 / 3, 16.0 / 9, 15.0 / 8)
+private val secondRatios = listOf(1.0, 16.0 / 15, 9.0 / 8, 6.0 / 5, 81.0 / 64, 27.0 / 20,
+    729.0 / 512, 3.0 / 2, 8.0 / 5, 27.0 / 16, 9.0 / 5, 243.0 / 128)
+
+// Keys C1 ... C8 = 7 full octaves + the final C8 = 85 keys.
+private const val KEY_COUNT = 85
+
+private val whiteBefore: List<Int> = run {
+    var count = 0
+    (0 until KEY_COUNT).map { k ->
+        val before = count
+        if (!isBlackPos[k % 12]) count++
+        before
+    }
+}
+private val totalWhites: Int = (0 until KEY_COUNT).count { !isBlackPos[it % 12] }
 
 private enum class TuningMode(val title: String) {
-    EQ("EQ Tuning"),
-    FIRST("All 1st Shruti"),
-    SECOND("All 2nd Shruti"),
+    FIRST("All Shruti 1st"),
+    SECOND("All Shruti 2nd"),
     MANUAL("Manual Arrangement")
 }
 
 private data class SavedProfile(val name: String, val values: List<Double>, val choices: List<String>)
 
-private class ReedVoice {
-    @Volatile private var running = false
-    @Volatile private var frequency = 261.33
-    private var track: AudioTrack? = null
+// ---------------------------------------------------------------------------
+// Polyphonic reed-like synth: any number of keys can sound together.
+// ---------------------------------------------------------------------------
+private class Voice(val id: Int, f: Double) {
+    @Volatile var freq: Double = f
+    @Volatile var held: Boolean = true
+    var phase: Double = 0.0
+    var gain: Double = 0.0
+}
 
-    fun play(hz: Double) {
-        frequency = hz.coerceIn(20.0, 5000.0)
-        if (running) return
-        running = true
-        Thread {
-            val rate = 44100
+private class ReedEngine {
+    private val lock = Any()
+    private val voices = ArrayList<Voice>()
+    private var alive = false
+    private val weights = doubleArrayOf(1.0, .62, .34, .20, .12, .075, .045)
+
+    fun noteOn(id: Int, hz: Double) {
+        synchronized(lock) {
+            val existing = voices.firstOrNull { it.id == id }
+            if (existing != null) {
+                existing.freq = hz
+                existing.held = true
+            } else {
+                if (voices.size >= 12) voices.removeAt(0)
+                voices.add(Voice(id, hz))
+            }
+            if (!alive) {
+                alive = true
+                val t = Thread { runLoop() }
+                t.isDaemon = true
+                t.start()
+            }
+        }
+    }
+
+    fun noteOff(id: Int) {
+        synchronized(lock) { voices.firstOrNull { it.id == id }?.held = false }
+    }
+
+    fun release() {
+        synchronized(lock) {
+            voices.clear()
+            alive = false
+        }
+    }
+
+    private fun isAlive(): Boolean = synchronized(lock) { alive }
+
+    private fun runLoop() {
+        val rate = 44100
+        var track: AudioTrack? = null
+        try {
             val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(4096)
-            val audio = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(2048)
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(min * 2).setTransferMode(AudioTrack.MODE_STREAM).build()
-            track = audio
-            val buffer = ShortArray(1024)
-            var phase = 0.0
-            val weights = doubleArrayOf(1.0, .62, .34, .20, .12, .075, .045)
-            try {
-                audio.play()
-                while (running) {
-                    val f = frequency
-                    for (i in buffer.indices) {
-                        var sample = 0.0
-                        for (h in weights.indices) sample += weights[h] * sin(phase * (h + 1) + h * .13)
-                        buffer[i] = (tanh(sample * .72) / 1.8 * 32767).toInt()
-                            .coerceIn(-32768, 32767).toShort()
-                        phase += 2 * PI * f / rate
-                        if (phase >= 2 * PI) phase %= 2 * PI
+                .setBufferSizeInBytes(min)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track = t
+            t.play()
+            val n = 512
+            val mix = DoubleArray(n)
+            val out = ShortArray(n)
+            val attack = 1.0 / (0.012 * rate)
+            val relStep = 1.0 / (0.09 * rate)
+            var idle = 0
+            while (isAlive()) {
+                val list = synchronized(lock) { ArrayList(voices) }
+                if (list.isEmpty()) {
+                    idle++
+                    if (idle > 750) {
+                        val stop = synchronized(lock) {
+                            if (voices.isEmpty()) { alive = false; true } else false
+                        }
+                        if (stop) break
+                        idle = 0
                     }
-                    audio.write(buffer, 0, buffer.size)
+                    Thread.sleep(4)
+                    continue
                 }
-            } catch (_: Exception) {
-            } finally {
-                try { audio.pause(); audio.flush(); audio.stop() } catch (_: Exception) {}
-                audio.release()
-                track = null
-                running = false
+                idle = 0
+                java.util.Arrays.fill(mix, 0.0)
+                for (v in list) {
+                    val f = v.freq
+                    val inc = 2 * PI * f / rate
+                    var nh = 0
+                    for (h in weights.indices) if (f * (h + 1) < 20000.0) nh = h + 1
+                    var ph = v.phase
+                    var g = v.gain
+                    val up = v.held
+                    for (i in 0 until n) {
+                        if (up) {
+                            if (g < 1.0) g = minOf(1.0, g + attack)
+                        } else {
+                            g = maxOf(0.0, g - relStep)
+                        }
+                        var s = 0.0
+                        for (h in 0 until nh) s += weights[h] * sin(ph * (h + 1) + h * 0.13)
+                        mix[i] += s * g * 0.22
+                        ph += inc
+                        if (ph >= 2 * PI) ph -= 2 * PI
+                    }
+                    v.phase = ph
+                    v.gain = g
+                }
+                for (i in 0 until n) {
+                    out[i] = (tanh(mix[i]) * 0.9 * 32767).toInt().coerceIn(-32768, 32767).toShort()
+                }
+                t.write(out, 0, n)
+                synchronized(lock) { voices.removeAll { !it.held && it.gain <= 0.0005 } }
             }
-        }.start()
+        } catch (_: Exception) {
+            synchronized(lock) { alive = false }
+        } finally {
+            try { track?.pause(); track?.flush(); track?.stop() } catch (_: Exception) {}
+            try { track?.release() } catch (_: Exception) {}
+        }
     }
-    fun stop() { running = false }
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+private val cream = Color(0xFFF5E6C8)
+
+@Composable
+private fun PianoKey(
+    modifier: Modifier,
+    black: Boolean,
+    pressed: Boolean,
+    letter: String,
+    west: String,
+    hz: String,
+    emphasis: Color?,
+    onDown: () -> Unit,
+    onUp: () -> Unit
+) {
+    val down by rememberUpdatedState(onDown)
+    val up by rememberUpdatedState(onUp)
+    val shape = RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp)
+    val brush = if (black) {
+        if (pressed) Brush.verticalGradient(listOf(Color(0xFF8A5A1E), Color(0xFFB9812F)))
+        else Brush.verticalGradient(listOf(Color(0xFF0E0E0E), Color(0xFF3A2A20)))
+    } else {
+        if (pressed) Brush.verticalGradient(listOf(Color(0xFFF2C46B), Color(0xFFE0A33C)))
+        else Brush.verticalGradient(listOf(Color(0xFFFFFDF6), Color(0xFFE6DCC4)))
+    }
+    Box(
+        modifier = modifier
+            .background(brush, shape)
+            .border(1.dp, Color(0xFF2B1B10), shape)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val first = awaitFirstDown(requireUnconsumed = false)
+                    down()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                            val change = event.changes.firstOrNull { it.id == first.id } ?: break
+                            if (!change.pressed || change.isConsumed) break
+                        }
+                    } finally {
+                        up()
+                    }
+                }
+            },
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(bottom = 6.dp)
+        ) {
+            Text(hz, fontSize = 8.sp, color = if (black) Color(0xFFD8C9A8) else Color(0xFF6B5A44))
+            Text(letter, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                color = emphasis ?: (if (black) Color(0xFFFFF3D6) else Color(0xFF2B1B10)))
+            Text(west, fontSize = 10.sp, color = if (black) Color(0xFFD8C9A8) else Color(0xFF6B5A44))
+        }
+    }
+}
+
+@Composable
+private fun ManualRow(
+    i: Int,
+    saHz: Double,
+    ratios: SnapshotStateList<Double>,
+    choices: SnapshotStateList<String>
+) {
+    var text by remember { mutableStateOf("%.4f".format(saHz * ratios[i])) }
+    val locked = i == 0
+    val pad = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("${noteNames[i]} (${noteShort[i]})", fontWeight = FontWeight.Medium)
+        if (!locked) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (c in listOf("1st", "2nd", "Custom")) {
+                    val onClick = {
+                        choices[i] = c
+                        if (c == "1st") {
+                            ratios[i] = firstRatios[i]
+                            text = "%.4f".format(saHz * ratios[i])
+                        } else if (c == "2nd") {
+                            ratios[i] = secondRatios[i]
+                            text = "%.4f".format(saHz * ratios[i])
+                        }
+                    }
+                    if (choices[i] == c) {
+                        Button(onClick = onClick, contentPadding = pad) { Text(c, fontSize = 12.sp) }
+                    } else {
+                        OutlinedButton(onClick = onClick, contentPadding = pad) { Text(c, fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+        OutlinedTextField(
+            value = text,
+            onValueChange = { raw ->
+                text = raw
+                val hz = raw.replace(',', '.').toDoubleOrNull()
+                if (hz != null && saHz > 0 && hz / saHz in 0.5..2.0) {
+                    ratios[i] = hz / saHz
+                    choices[i] = "Custom"
+                }
+            },
+            label = { Text("Hz") },
+            enabled = !locked,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
 
 @Composable
 private fun ShrutiReedScreen(context: Context) {
-    val voice = remember { ReedVoice() }
-    DisposableEffect(Unit) { onDispose { voice.stop() } }
+    val engine = remember { ReedEngine() }
+    DisposableEffect(Unit) { onDispose { engine.release() } }
+    val prefs = remember { context.getSharedPreferences("shruti_reed", Context.MODE_PRIVATE) }
 
-    var saText by remember { mutableStateOf("120.00") }
-    var paText by remember { mutableStateOf("180.00") }
-    var mode by remember { mutableStateOf(TuningMode.EQ) }
-    val values = remember { mutableStateListOf<Double>().apply {
-        repeat(12) { i -> add(261.33 * Math.pow(2.0, i / 12.0)) }
-    } }
+    var saHz by remember { mutableDoubleStateOf(prefs.getString("sa_hz", null)?.toDoubleOrNull() ?: 120.0) }
+    var refOct by remember { mutableIntStateOf(prefs.getInt("ref_oct", 3)) }
+    var mode by remember { mutableStateOf(TuningMode.FIRST) }
+    val ratios = remember { mutableStateListOf<Double>().apply { addAll(firstRatios) } }
     val choices = remember { mutableStateListOf<String>().apply { repeat(12) { add("1st") } } }
-    var active by remember { mutableIntStateOf(-1) }
-    var status by remember { mutableStateOf("Choose a note to play") }
-    var profileName by remember { mutableStateOf("") }
+    var pressedKeys by remember { mutableStateOf(setOf<Int>()) }
+    var info by remember { mutableStateOf("Touch a key to play") }
     var profiles by remember { mutableStateOf(loadProfiles(context)) }
-    var showProfileDialog by remember { mutableStateOf(false) }
-    var selectedProfile by remember { mutableStateOf("") }
+    var profileName by remember { mutableStateOf("") }
+    var modeMenu by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showEdit by remember { mutableStateOf(false) }
+    var showSave by remember { mutableStateOf(false) }
+    var showLoad by remember { mutableStateOf(false) }
 
-    // Ratios from the user's 22 Shruti frequency table (Sa = 1/1, Pa = 3/2 fixed).
-    // 1st = first shruti of the pair (r1, R1, g1, G1, m1, M1, d1, D1, n1, N1)
-    // 2nd = second shruti of the pair (r2, R2, g2, G2, m2, M2, d2, D2, n2, N2)
-    val firstRatios = listOf(1.0, 256.0/243, 10.0/9, 32.0/27, 5.0/4, 4.0/3,
-        45.0/32, 3.0/2, 128.0/81, 5.0/3, 16.0/9, 15.0/8)
-    val secondRatios = listOf(1.0, 16.0/15, 9.0/8, 6.0/5, 81.0/64, 27.0/20,
-        729.0/512, 3.0/2, 8.0/5, 27.0/16, 9.0/5, 243.0/128)
+    val scope = rememberCoroutineScope()
+    val whiteW = 54.dp
+    val blackW = 34.dp
+    val whitePx = with(LocalDensity.current) { whiteW.toPx() }
+    val scroll = rememberScrollState(initial = (2 * 7 * whitePx).toInt())
 
-    fun sa(): Double = saText.toDoubleOrNull()?.takeIf { it in 20.0..2000.0 } ?: 120.0
-    fun pa(): Double = paText.toDoubleOrNull()?.takeIf { it in 20.0..5000.0 } ?: (sa() * 1.5)
+    fun keyHz(k: Int): Double =
+        saHz * ratios[k % 12] * 2.0.pow((1 + k / 12 - refOct).toDouble())
 
-    fun applyMode(newMode: TuningMode) {
-        mode = newMode
-        val tonic = sa()
-        val pancham = pa()
-        for (i in 0 until 12) {
-            values[i] = when (newMode) {
-                TuningMode.EQ -> tonic * Math.pow(2.0, i / 12.0)
-                TuningMode.FIRST -> if (i == 0) tonic else if (i == 7) pancham else tonic * firstRatios[i]
-                TuningMode.SECOND -> if (i == 0) tonic else if (i == 7) pancham else tonic * secondRatios[i]
-                TuningMode.MANUAL -> values[i]
-            }
-            if (newMode == TuningMode.FIRST) choices[i] = "1st"
-            if (newMode == TuningMode.SECOND) choices[i] = "2nd"
+    fun applyMode(m: TuningMode) {
+        mode = m
+        if (m == TuningMode.FIRST) {
+            for (i in 0 until 12) { ratios[i] = firstRatios[i]; choices[i] = "1st" }
+        } else if (m == TuningMode.SECOND) {
+            for (i in 0 until 12) { ratios[i] = secondRatios[i]; choices[i] = "2nd" }
         }
-        status = "${newMode.title} applied"
+        info = m.title
     }
 
     fun saveProfile() {
         val name = profileName.trim()
-        if (name.isEmpty()) { status = "Enter a name for this tuning"; return }
+        if (name.isEmpty()) { info = "Enter a name first"; return }
         val updated = profiles.filterNot { it.name.equals(name, true) } +
-            SavedProfile(name, values.toList(), choices.toList())
+            SavedProfile(name, (0 until 12).map { saHz * ratios[it] }, choices.toList())
         profiles = updated
         persistProfiles(context, updated)
-        status = "Saved tuning: $name"
-        showProfileDialog = false
+        info = "Saved: $name"
+        showSave = false
     }
 
-    fun loadProfile(profile: SavedProfile) {
+    fun loadProfile(p: SavedProfile) {
+        val base = p.values.getOrNull(0)?.takeIf { it > 0 } ?: saHz
         for (i in 0 until 12) {
-            values[i] = profile.values.getOrElse(i) { values[i] }
-            choices[i] = profile.choices.getOrElse(i) { "Custom" }
+            val v = p.values.getOrNull(i)
+            if (v != null) ratios[i] = v / base
+            choices[i] = p.choices.getOrElse(i) { "Custom" }
         }
+        if (base in 10.0..2000.0) saHz = base
         mode = TuningMode.MANUAL
-        profileName = profile.name
-        status = "Loaded ${profile.name}"
+        profileName = p.name
+        info = "Loaded: ${p.name}"
+        showLoad = false
     }
 
     Scaffold { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("SHRUTI REED", style = MaterialTheme.typography.headlineMedium)
-            Text("12-note chromatic harmonium • frequency-first tuning",
-                style = MaterialTheme.typography.bodyMedium)
-
-            Text("TUNING MODE", style = MaterialTheme.typography.titleSmall)
-            TuningMode.values().forEach { option ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Row(Modifier.weight(1f)) {
-                        RadioButton(selected = mode == option, onClick = { applyMode(option) })
-                        Text(option.title, modifier = Modifier.padding(top = 12.dp))
-                    }
-                    if (option == TuningMode.MANUAL) {
-                        Text("Edit & save", modifier = Modifier.padding(top = 12.dp),
-                            style = MaterialTheme.typography.labelSmall)
+        Column(
+            Modifier.fillMaxSize().padding(padding).background(Color(0xFF2B1B10)).padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // ---- header with the mode menu at the top right ----
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("SHRUTI REED", color = cream, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("Sa ${"%.2f".format(saHz)} Hz = C$refOct", color = cream, fontSize = 12.sp)
+                }
+                Box {
+                    OutlinedButton(onClick = { modeMenu = true }) { Text("${mode.title} ▾", color = cream) }
+                    DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
+                        TuningMode.values().forEach { m ->
+                            DropdownMenuItem(
+                                text = { Text((if (mode == m) "✓  " else "     ") + m.title) },
+                                onClick = { applyMode(m); modeMenu = false }
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Sa & octave settings") },
+                            onClick = { modeMenu = false; showSettings = true }
+                        )
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(saText, { saText = it }, label = { Text("Sa Hz") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.weight(1f), singleLine = true)
-                OutlinedTextField(paText, { paText = it }, label = { Text("Pa Hz") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.weight(1f), singleLine = true)
-            }
-            Text("Sa and Pa are fixed in the three preset modes. In Manual mode, you can edit all 12 notes, including Pa, for experiments.",
-                style = MaterialTheme.typography.bodySmall)
+            Text(info, color = Color(0xFFFFD27A), fontSize = 16.sp,
+                fontWeight = FontWeight.Bold, maxLines = 1)
 
             if (mode == TuningMode.MANUAL) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(profileName, { profileName = it },
-                        label = { Text("Arrangement name") }, modifier = Modifier.weight(1f),
-                        singleLine = true)
-                    Button(onClick = { saveProfile() }) { Text("Save") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { showEdit = true }, modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp)) { Text("Edit notes", color = cream, fontSize = 13.sp) }
+                    OutlinedButton(onClick = { showSave = true }, modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp)) { Text("Save", color = cream, fontSize = 13.sp) }
+                    OutlinedButton(onClick = { showLoad = true }, modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp)) { Text("Saved (${profiles.size})", color = cream, fontSize = 13.sp) }
                 }
-                if (profiles.isNotEmpty()) {
-                    Text("SAVED ARRANGEMENTS", style = MaterialTheme.typography.titleSmall)
-                    profiles.forEach { profile ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(profile.name, modifier = Modifier.weight(1f).padding(top = 10.dp))
-                            TextButton(onClick = { loadProfile(profile) }) { Text("Load") }
+            }
+
+            // ---- jump to an octave ----
+            Row(Modifier.fillMaxWidth()) {
+                for (o in 1..8) {
+                    TextButton(
+                        onClick = { scope.launch { scroll.animateScrollTo(((o - 1) * 7 * whitePx).toInt()) } },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(0.dp)
+                    ) { Text("C$o", color = cream, fontSize = 13.sp) }
+                }
+            }
+
+            // ---- harmonium keyboard ----
+            Box(
+                Modifier.weight(1f).fillMaxWidth()
+                    .background(Color(0xFF5A3517), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 6.dp, vertical = 8.dp)
+            ) {
+                Box(Modifier.fillMaxHeight().horizontalScroll(scroll).width(whiteW * totalWhites)) {
+                    for (k in 0 until KEY_COUNT) {
+                        val pos = k % 12
+                        if (!isBlackPos[pos]) {
+                            val oct = 1 + k / 12
+                            PianoKey(
+                                modifier = Modifier.offset(x = whiteW * whiteBefore[k]).width(whiteW).fillMaxHeight(),
+                                black = false,
+                                pressed = k in pressedKeys,
+                                letter = noteShort[pos],
+                                west = "${westNames[pos]}$oct",
+                                hz = "%.1f".format(keyHz(k)),
+                                emphasis = if (pos == 0) Color(0xFFC62828) else if (pos == 7) Color(0xFF1565C0) else null,
+                                onDown = {
+                                    pressedKeys = pressedKeys + k
+                                    engine.noteOn(k, keyHz(k))
+                                    info = "${noteNames[pos]} (${noteShort[pos]}) ${westNames[pos]}$oct  %.2f Hz".format(keyHz(k))
+                                },
+                                onUp = {
+                                    pressedKeys = pressedKeys - k
+                                    engine.noteOff(k)
+                                }
+                            )
+                        }
+                    }
+                    for (k in 0 until KEY_COUNT) {
+                        val pos = k % 12
+                        if (isBlackPos[pos]) {
+                            val oct = 1 + k / 12
+                            PianoKey(
+                                modifier = Modifier.offset(x = whiteW * whiteBefore[k] - blackW / 2)
+                                    .width(blackW).fillMaxHeight(0.62f),
+                                black = true,
+                                pressed = k in pressedKeys,
+                                letter = noteShort[pos],
+                                west = "${westNames[pos]}$oct",
+                                hz = "%.1f".format(keyHz(k)),
+                                emphasis = null,
+                                onDown = {
+                                    pressedKeys = pressedKeys + k
+                                    engine.noteOn(k, keyHz(k))
+                                    info = "${noteNames[pos]} (${noteShort[pos]}) ${westNames[pos]}$oct  %.2f Hz".format(keyHz(k))
+                                },
+                                onUp = {
+                                    pressedKeys = pressedKeys - k
+                                    engine.noteOff(k)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Sa & octave settings ----
+    if (showSettings) {
+        var saTxt by remember { mutableStateOf("%.2f".format(saHz)) }
+        var octTxt by remember { mutableStateOf(refOct.toString()) }
+        AlertDialog(
+            onDismissRequest = { showSettings = false },
+            title = { Text("Sa & octave") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(saTxt, { saTxt = it }, label = { Text("Sa frequency (Hz)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    OutlinedTextField(octTxt, { octTxt = it }, label = { Text("This Sa is in octave (1-8)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    Text("All other octaves are exact doublings / halvings of this Sa.", fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val s = saTxt.replace(',', '.').toDoubleOrNull()
+                    val o = octTxt.toIntOrNull()
+                    if (s != null && s in 10.0..2000.0) saHz = s
+                    if (o != null && o in 1..8) refOct = o
+                    prefs.edit().putString("sa_hz", saHz.toString()).putInt("ref_oct", refOct).apply()
+                    showSettings = false
+                }) { Text("Apply") }
+            },
+            dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } }
+        )
+    }
+
+    // ---- Manual arrangement: edit 12 notes ----
+    if (showEdit) {
+        AlertDialog(
+            onDismissRequest = { showEdit = false },
+            title = { Text("Edit notes (octave C$refOct)") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    for (i in 0 until 12) ManualRow(i, saHz, ratios, choices)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showEdit = false }) { Text("Done") } }
+        )
+    }
+
+    // ---- Save ----
+    if (showSave) {
+        AlertDialog(
+            onDismissRequest = { showSave = false },
+            title = { Text("Save arrangement") },
+            text = {
+                OutlinedTextField(profileName, { profileName = it },
+                    label = { Text("Name (e.g. Raag Bhairav)") }, singleLine = true)
+            },
+            confirmButton = { TextButton(onClick = { saveProfile() }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { showSave = false }) { Text("Cancel") } }
+        )
+    }
+
+    // ---- Load / delete ----
+    if (showLoad) {
+        AlertDialog(
+            onDismissRequest = { showLoad = false },
+            title = { Text("Saved arrangements") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (profiles.isEmpty()) Text("Nothing saved yet.")
+                    profiles.forEach { p ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(p.name, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { loadProfile(p) }) { Text("Load") }
                             TextButton(onClick = {
-                                profiles = profiles.filterNot { it.name == profile.name }
+                                profiles = profiles.filterNot { it.name == p.name }
                                 persistProfiles(context, profiles)
-                                status = "Deleted ${profile.name}"
                             }) { Text("Delete") }
                         }
                     }
                 }
-            }
-
-            Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("HARMONIUM KEYBOARD", style = MaterialTheme.typography.titleLarge)
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                noteSpecs.forEachIndexed { i, note ->
-                    Button(onClick = {
-                        active = i
-                        voice.play(values[i])
-                        status = "Playing ${note.label}: %.4f Hz".format(values[i])
-                    }) { Text(note.short) }
-                }
-            }
-            OutlinedButton(onClick = {
-                voice.stop()
-                active = -1
-                status = "Sound stopped"
-            }, modifier = Modifier.fillMaxWidth()) { Text("STOP") }
-
-            Text("NOTE FREQUENCIES", style = MaterialTheme.typography.titleLarge)
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(noteSpecs) { index, note ->
-                    Card {
-                        Column(Modifier.fillMaxWidth().padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("${note.label} (${note.short})", style = MaterialTheme.typography.titleMedium)
-                                if (note.locked && mode != TuningMode.MANUAL) {
-                                    Text("FIXED", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                OutlinedTextField(
-                                    value = "%.4f".format(values[index]),
-                                    onValueChange = { raw ->
-                                        raw.toDoubleOrNull()?.let { hz ->
-                                            if (hz in 20.0..5000.0) {
-                                                values[index] = hz
-                                                choices[index] = "Custom"
-                                                if (mode != TuningMode.MANUAL) mode = TuningMode.MANUAL
-                                            }
-                                        }
-                                    },
-                                    label = { Text("Hz") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                    modifier = Modifier.weight(1f), singleLine = true
-                                )
-                                if (mode == TuningMode.MANUAL && !note.locked) {
-                                    var expanded by remember { mutableStateOf(false) }
-                                    Box {
-                                        OutlinedButton(onClick = { expanded = true }) { Text(choices[index]) }
-                                        DropdownMenu(expanded, { expanded = false }) {
-                                            listOf("1st", "2nd", "Custom").forEach { choice ->
-                                                DropdownMenuItem(text = { Text(choice) }, onClick = {
-                                                    choices[index] = choice
-                                                    val tonic = sa()
-                                                    values[index] = when (choice) {
-                                                        "1st" -> tonic * firstRatios[index]
-                                                        "2nd" -> tonic * secondRatios[index]
-                                                        else -> values[index]
-                                                    }
-                                                    expanded = false
-                                                })
-                                            }
-                                        }
-                                    }
-                                }
-                                Button(onClick = {
-                                    active = index
-                                    voice.play(values[index])
-                                    status = "Playing ${note.label}: %.4f Hz".format(values[index])
-                                }) { Text("Play") }
-                            }
-                        }
-                    }
-                }
-            }
-            Text("1st / 2nd ratios come from your 22 Shruti frequency table (Sa = 120 Hz).",
-                style = MaterialTheme.typography.bodySmall)
-        }
+            },
+            confirmButton = { TextButton(onClick = { showLoad = false }) { Text("Close") } }
+        )
     }
 }
 
