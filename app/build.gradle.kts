@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.shrutireed"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.4"
+        versionCode = 3
+        versionName = "0.5"
     }
     signingConfigs {
         getByName("debug") {
