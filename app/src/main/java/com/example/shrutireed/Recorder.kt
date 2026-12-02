@@ -252,7 +252,7 @@ class AppRecorder(private val context: Context, private val engine: ReedEngine) 
 
     private fun beginTee() {
         val f = File(context.cacheDir, "inside_" + System.currentTimeMillis() + ".pcm")
-        val t = PcmTee(f, 44100)
+        val t = PcmTee(f, engine.sampleRate)
         teeFile = f
         tee = t
         engine.tee = t
@@ -352,7 +352,7 @@ class AppRecorder(private val context: Context, private val engine: ReedEngine) 
         tee = null
         t.finish()
         val wav = File(context.cacheDir, "rec_" + System.currentTimeMillis() + ".wav")
-        Wav.pcmToWav(pcm, wav, 44100)
+        Wav.pcmToWav(pcm, wav, engine.sampleRate)
         val where = Saver.save(context, wav, "22Shruti_" + stamp() + ".wav", "audio/x-wav", false)
         pcm.delete()
         wav.delete()
@@ -390,7 +390,7 @@ class AppRecorder(private val context: Context, private val engine: ReedEngine) 
         if (inside && t != null && pcm != null) {
             t.finish()
             val muxed = File(context.cacheDir, "muxed_" + System.currentTimeMillis() + ".mp4")
-            val ok = try { Mux.addAudio(file, pcm, 44100, muxed); true } catch (e: Exception) { false }
+            val ok = try { Mux.addAudio(file, pcm, engine.sampleRate, muxed); true } catch (e: Exception) { false }
             val finalFile = if (ok) muxed else file
             val where = Saver.save(context, finalFile, name, "video/mp4", true)
             file.delete()
