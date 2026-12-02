@@ -1,8 +1,11 @@
 package com.example.shrutireed
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Process
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
@@ -27,18 +30,17 @@ class Inst(
 
 val instruments: List<Inst> = listOf(
     Inst("Harmonium", doubleArrayOf(1.0, .62, .34, .20, .12, .075, .045), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.13),
-    Inst("Piano", doubleArrayOf(1.0, .72, .45, .30, .22, .14, .10, .07, .05, .035, .025, .018), 0.3, 2.2, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+    Inst("Piano", doubleArrayOf(1.0, .85, .60, .42, .30, .22, .15, .11, .08, .06, .04, .03), 0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
     Inst("Violin", doubleArrayOf(1.0, .85, .72, .55, .5, .38, .3, .27, .22, .18, .14, .12, .1, .08), 3.0, 0.0, 5.5, 0.004, 0.0, 0.0, 0.9, 0.0),
-    Inst("Flute", doubleArrayOf(1.0, .22, .10, .05, .02, .01), 2.5, 0.0, 5.0, 0.002, 0.06, 0.0, 1.1, 0.0),
-    Inst("Guitar", doubleArrayOf(1.0, .7, .5, .35, .25, .15, .1, .08, .05, .04, .03), 0.2, 1.3, 0.0, 0.0, 0.0, 0.003, 1.0, 0.0),
+    Inst("Flute", doubleArrayOf(1.0, .22, .10, .05, .02, .01), 2.5, 0.0, 5.0, 0.002, 0.006, 0.0, 1.1, 0.0),
+    Inst("Guitar", doubleArrayOf(1.0, .8, .6, .4, .28, .18, .12, .08, .05, .04, .03), 0.1, 0.6, 0.0, 0.0, 0.0, 0.003, 1.0, 0.0),
     Inst("Sitar", doubleArrayOf(.6, 1.0, .9, .85, .8, .7, .65, .6, .5, .45, .4, .35, .3, .25, .2, .15), 0.2, 2.0, 0.0, 0.0, 0.0, 0.010, 0.85, 0.0),
-    Inst("Trumpet", doubleArrayOf(.8, 1.0, .9, .75, .55, .4, .28, .2, .14, .1, .07, .05), 1.8, 0.0, 5.0, 0.002, 0.02, 0.0, 0.85, 0.0),
+    Inst("Trumpet", doubleArrayOf(.8, 1.0, .9, .75, .55, .4, .28, .2, .14, .1, .07, .05), 1.8, 0.0, 5.0, 0.002, 0.018, 0.0, 0.85, 0.0),
     Inst("Organ", doubleArrayOf(1.0, .7, .05, .45, .02, .3, .02, .2), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
     Inst("Pure Sine", doubleArrayOf(1.0), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0)
 )
 
 private const val TBL = 2048
-private const val RATE = 44100
 private val bandMaxHz = doubleArrayOf(250.0, 1000.0, 3000.0, 9000.0)
 
 private fun buildTables(): Array<Array<FloatArray>> = Array(instruments.size) { ii ->
@@ -179,7 +181,19 @@ class Voice(val id: Int, f: Double, val inst: Int) {
 }
 
 /** Polyphonic synth engine: any number of keys, several instruments, tone controls, reverb, optional recording tap. */
-class ReedEngine {
+class ReedEngine(context: Context) {
+    /** The phone's own output rate and buffer size, so Android can use its fast low-latency audio path. */
+    val sampleRate: Int
+    private val blockSize: Int
+
+    init {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        sampleRate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+            ?.takeIf { it in 8000..96000 } ?: 48000
+        blockSize = (am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256)
+            .coerceIn(128, 512)
+    }
+
     private val lock = Any()
     private val voices = ArrayList<Voice>()
     private var alive = false
@@ -208,7 +222,7 @@ class ReedEngine {
         v.bend = ins.bend
         v.decayMul = if (ins.tau > 0.0) {
             val tauEff = (ins.tau * (261.6 / v.freq).pow(0.55)).coerceIn(0.25, 6.0)
-            exp(-1.0 / (tauEff * RATE))
+            exp(-1.0 / (tauEff * sampleRate))
         } else 1.0
     }
 
@@ -225,13 +239,22 @@ class ReedEngine {
                 setup(v)
                 voices.add(v)
             }
-            if (!alive) {
-                alive = true
-                val t = Thread { runLoop() }
-                t.isDaemon = true
-                t.start()
-            }
+            ensureRunning()
         }
+    }
+
+    private fun ensureRunning() {
+        if (!alive) {
+            alive = true
+            val t = Thread { runLoop() }
+            t.isDaemon = true
+            t.start()
+        }
+    }
+
+    /** Starts the audio stream right away so the first key press has no start-up delay. */
+    fun start() {
+        synchronized(lock) { ensureRunning() }
     }
 
     fun noteOff(id: Int) {
@@ -250,29 +273,33 @@ class ReedEngine {
     private fun runLoop() {
         var track: AudioTrack? = null
         try {
-            val min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(2048)
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Exception) {}
+            val rate = sampleRate
+            val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT)
             val t = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE)
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(min * 2)
+                .setBufferSizeInBytes(min)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
             track = t
             t.play()
 
-            val n = 512
+            val n = blockSize
+            val idleLimit = rate * 600 / n
             val mix = DoubleArray(n)
             val out = ShortArray(n)
             val lowS = Biquad()
             val highS = Biquad()
             val pres = Biquad()
             val reverb = Reverb()
-            val fs = RATE.toDouble()
+            val fs = rate.toDouble()
             var seenVersion = -1
             var masterGain = 1.0
             var wet = 0.0
@@ -295,20 +322,24 @@ class ReedEngine {
                 if (list.isEmpty()) {
                     if (tail <= 0) {
                         idle++
-                        if (idle > 750) {
+                        if (idle > idleLimit) {
                             val stop = synchronized(lock) {
                                 if (voices.isEmpty()) { alive = false; true } else false
                             }
                             if (stop) break
                             idle = 0
                         }
-                        Thread.sleep(4)
+                        // keep the stream running with silence so a key press never waits for start-up
+                        java.util.Arrays.fill(out, 0.toShort())
+                        val tq = tee
+                        if (tq != null) tq.push(out, n)
+                        t.write(out, 0, n)
                         continue
                     }
                     tail -= n
                 } else {
                     idle = 0
-                    tail = if (wet > 0.0) RATE * 3 else 0
+                    tail = if (wet > 0.0) rate * 3 else 0
                 }
 
                 java.util.Arrays.fill(mix, 0.0)
@@ -319,10 +350,10 @@ class ReedEngine {
                     val fBase = v.freq.coerceIn(20.0, 10000.0)
                     val band = if (fBase < 250.0) 0 else if (fBase < 1000.0) 1 else if (fBase < 3000.0) 2 else 3
                     val tbl = tables[v.inst][band]
-                    val atk = 1.0 / (maxOf(0.001, fIn * ins.attackScale) * RATE)
-                    val rel = 1.0 / (maxOf(0.001, fOut) * RATE)
-                    val vibInc = 2.0 * PI * ins.vibHz / RATE
-                    val vibRamp = 0.15 * RATE
+                    val atk = 1.0 / (maxOf(0.001, fIn * ins.attackScale) * rate)
+                    val rel = 1.0 / (maxOf(0.001, fOut) * rate)
+                    val vibInc = 2.0 * PI * ins.vibHz / rate
+                    val vibRamp = 0.15 * rate
                     val dm = v.decayMul
                     val lvl = ins.level * 0.6
                     val up = v.held
@@ -345,7 +376,7 @@ class ReedEngine {
                             vp += vibInc
                             if (vp > 2.0 * PI) vp -= 2.0 * PI
                         }
-                        ph += fBase * (1.0 + vib + bend) / RATE
+                        ph += fBase * (1.0 + vib + bend) / rate
                         if (ph >= 1.0) ph -= 1.0
                         val pos = ph * TBL
                         val idx = pos.toInt()
