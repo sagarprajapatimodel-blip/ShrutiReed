@@ -310,9 +310,12 @@ private fun ManualRow(
 @Composable
 private fun ShrutiReedScreen(context: Context) {
     val ctx = LocalContext.current
-    val engine = remember { ReedEngine() }
+    val engine = remember { ReedEngine(context) }
     val recorder = remember { AppRecorder(context, engine) }
-    DisposableEffect(Unit) { onDispose { engine.release() } }
+    DisposableEffect(Unit) {
+        engine.start()
+        onDispose { engine.release() }
+    }
     val prefs = remember { context.getSharedPreferences("shruti_reed", Context.MODE_PRIVATE) }
 
     // ---- tuning state ----
@@ -726,8 +729,8 @@ private fun ShrutiReedScreen(context: Context) {
                                     hz = if (showFreq) "%.1f".format(keyHz(k)) else null,
                                     emphasis = if (deg == 0) Color(0xFFC62828) else if (deg == 7) Color(0xFF1565C0) else null,
                                     onDown = {
-                                        pressedKeys = pressedKeys + k
                                         engine.noteOn(k, keyHz(k))
+                                        pressedKeys = pressedKeys + k
                                         info = describe(k)
                                     },
                                     onUp = {
@@ -752,8 +755,8 @@ private fun ShrutiReedScreen(context: Context) {
                                     hz = if (showFreq) "%.1f".format(keyHz(k)) else null,
                                     emphasis = if (deg == 0) Color(0xFFFF8A80) else if (deg == 7) Color(0xFF82B1FF) else null,
                                     onDown = {
-                                        pressedKeys = pressedKeys + k
                                         engine.noteOn(k, keyHz(k))
+                                        pressedKeys = pressedKeys + k
                                         info = describe(k)
                                     },
                                     onUp = {
